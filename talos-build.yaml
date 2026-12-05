@@ -15,6 +15,7 @@
     mac_data: "52:54:00:00:00:02"
     iface_mgmt: "enx525400000001"
     iface_data: "enx525400000002"
+    data_subnet: "10.50.40.0/24"
     vm_ip: "10.50.50.10"
   tasks:
     - name: Pre-flight Sanity Checks
@@ -195,6 +196,10 @@
                 proxy:
                   disabled: true
               machine:
+                kubelet:
+                  nodeIP:
+                    validSubnets:
+                      - {{ data_subnet }}
                 network:
                   interfaces:
                     - interface: {{ iface_mgmt }}
@@ -305,8 +310,9 @@
             --set cgroup.hostRoot=/sys/fs/cgroup
             --set k8sServiceHost=localhost
             --set k8sServicePort=7445
-            --set devices="{ {{ iface_mgmt }}, {{ iface_data }} }"
-            --set directRoutingDevice={{ iface_mgmt }}
+            --set "devices[0]={{ iface_mgmt }}"
+            --set "devices[1]={{ iface_data }}"
+            --set extraConfig.direct-routing-device={{ iface_data }}
             --set l2announcements.enabled=true
           register: cilium_install
           changed_when: "'Release \"cilium\" does not exist. Installing it now.' in cilium_install.stdout or 'has been upgraded' in cilium_install.stdout"
