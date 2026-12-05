@@ -431,6 +431,22 @@
         KUBECONFIG: "{{ lab_dir }}/kubeconfig"
       changed_when: false
 
+    - name: Run cluster and control/data-plane isolation verification suite
+      command: "{{ lab_dir }}/verify.sh"
+      environment:
+        KUBECONFIG: "{{ lab_dir }}/kubeconfig"
+        TALOSCONFIG: "{{ lab_dir }}/talosconfig"
+        MGMT_IP: "{{ vm_ip }}"
+        DATA_IP: "10.50.40.10"
+        LB_VIP: "10.50.40.200"
+        IFACE_DATA: "{{ iface_data }}"
+      register: verify_result
+      changed_when: false
+
+    - name: Print verification summary
+      debug:
+        var: verify_result.stdout_lines
+
   handlers:
     - name: Reload NetworkManager
       ansible.builtin.command: nmcli connection reload

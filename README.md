@@ -1,6 +1,6 @@
 # homelab
 
-Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K talos-build.yaml`
+Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K talos-build.yaml` (runs [verify.sh](./verify.sh) at the end, which can also be run standalone).
 
 ## 1. Network Topology
 - **Core Router**: MikroTik RouterOS v7.
