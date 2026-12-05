@@ -34,10 +34,11 @@ Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K ta
 - **Talos Version**: `v1.14.7` (with `workloadIsolation: true`, `KubeNodeConfig.nodeIP.validSubnets` and `etcd` `advertisedSubnets`/`listenSubnets` pinned to `10.50.50.0/24`).
   - **Host Ingress Firewall** (native nftables): `NetworkDefaultActionConfig` set to `ingress: block`, with `NetworkRuleConfig` allowlists:
     - `:50000` (`apid`) & `:6443` (`kube-apiserver`): `10.50.50.0/24`, `192.168.88.0/24`, `192.168.99.0/24`.
+    - `:6443` (`kube-apiserver` from pods): `10.244.0.0/16`.
     - `:2379-2380` (`etcd`), `:10250` (`kubelet`), `:50001` (`trustd`), `:4240`/`:4244-4245` (Cilium/Hubble), `:8472/udp` (Cilium VXLAN): `10.50.50.0/24` only.
     - `:68/udp` (DHCP renewals): `10.50.50.0/24`, `10.50.40.0/24`.
     - Everything else (including any management/cluster-internal access from VLAN 40) is dropped.
-- **CNI**: Cilium `v1.20.5` (Kube-proxy replacement mode enabled on `enx525400000001,enx525400000002`, `bpf.hostLegacyRouting=true` for Talos hostDNS compatibility).
+- **CNI**: Cilium `v1.20.5` (Kube-proxy replacement mode enabled on `enx525400000001,enx525400000002`, `bpf.hostLegacyRouting=true` for Talos hostDNS compatibility, `socketLB.hostNamespaceOnly=true` for Kata/gVisor & service mesh ClusterIP compatibility).
   - Direct Routing Device: `enx525400000001` (management / cluster fabric vNIC).
   - L2 Announcements: Enabled on `enx525400000002` (VLAN 40 service front-end vNIC).
   - LoadBalancer IP Pool: `10.50.40.200-220` (`cilium.io/v2`).

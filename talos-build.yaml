@@ -16,6 +16,7 @@
     iface_data: "enx525400000002"
     mgmt_subnet: "10.50.50.0/24"
     data_subnet: "10.50.40.0/24"
+    pod_subnet: "10.244.0.0/16"
     lan_subnet: "192.168.88.0/24"
     oob_subnet: "192.168.99.0/24"
     vm_ip: "10.50.50.10"
@@ -242,6 +243,16 @@
               ---
               apiVersion: v1alpha1
               kind: NetworkRuleConfig
+              name: allow-pods-apiserver
+              portSelector:
+                ports:
+                  - 6443
+                protocol: tcp
+              ingress:
+                - subnet: {{ pod_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
               name: allow-cilium-vxlan
               portSelector:
                 ports:
@@ -263,7 +274,7 @@
               ---
               apiVersion: v1alpha1
               kind: KubeProxyConfig
-              $patch: delete
+              enabled: false
               ---
               apiVersion: v1alpha1
               kind: KubeFlannelCNIConfig
@@ -384,6 +395,7 @@
             --set cgroup.autoMount.enabled=false
             --set cgroup.hostRoot=/sys/fs/cgroup
             --set bpf.hostLegacyRouting=true
+            --set socketLB.hostNamespaceOnly=true
             --set k8sServiceHost=localhost
             --set k8sServicePort=7445
             --set "devices={{ iface_mgmt }}\,{{ iface_data }}"
