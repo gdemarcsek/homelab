@@ -3,13 +3,15 @@ kind: CiliumClusterwideNetworkPolicy
 metadata:
   name: dmz-block-lan-egress
 spec:
-  endpointSelector:
-    matchLabels: {} # This empty selector applies the policy to EVERY pod in the cluster
+  description: "Deny pod egress to private LAN, Guest, OOB, and Management subnets while keeping cluster and internet egress allowed."
+  endpointSelector: {} # Applies to every pod in the cluster
+  enableDefaultDeny:
+    egress: false
+    ingress: false
   egressDeny:
   - toCIDR:
-    - "192.168.1.0/24" # Home LAN subnet. Packets destined here will be dropped.
-    - "192.168.88.0/24"
-    - "10.50.50.0/24"
-  # Note: We don't need to specify an 'egress' allow list here. 
-  # Cilium will allow cluster and internet traffic by default, but strictly deny the CIDR above.
+    - "192.168.88.0/24" # Trusted home LAN
+    - "192.168.60.0/24" # Guest Wi-Fi VLAN
+    - "192.168.99.0/24" # OOB emergency admin port
+    - "10.50.50.0/24"   # Management / hypervisor / control-plane VLAN
 
