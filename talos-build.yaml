@@ -5,16 +5,20 @@
   gather_facts: yes
   vars:
     vm_name: talos-k8s
-    talos_version: v1.7.6
+    talos_version: v1.14.7
+    cilium_version: "1.20.5"
     lab_dir: "{{ lookup('env', 'HOME') }}/lab/talos"
-    iso_path: "/var/lib/libvirt/images/{{ vm_name }}.iso"
+    iso_path: "/var/lib/libvirt/images/{{ vm_name }}-{{ talos_version }}.iso"
     disk_path: "/var/lib/libvirt/images/{{ vm_name }}.qcow2"
-    phys_nic: "{{ ansible_default_ipv4.interface }}"
-    #lb_ip_pool: "192.168.1.240/29"
     mac_mgmt: "52:54:00:00:00:01"
     mac_data: "52:54:00:00:00:02"
-    iface_mgmt: "enx525400000001"
-    iface_data: "enx525400000002"
+    iface_mgmt: "enp1s0"
+    iface_data: "enp2s0"
+    mgmt_subnet: "10.50.50.0/24"
+    data_subnet: "10.50.40.0/24"
+    pod_subnet: "10.244.0.0/16"
+    lan_subnet: "192.168.88.0/24"
+    oob_subnet: "192.168.99.0/24"
     vm_ip: "10.50.50.10"
   tasks:
     - name: Pre-flight Sanity Checks
@@ -103,11 +107,19 @@
         state: directory
         mode: '0755'
 
-    - name: Ensure strictly version-matched talosctl (v1.7.6) is installed
+    - name: Check installed talosctl version
+      command: talosctl version --client --short
+      register: talosctl_installed
+      failed_when: false
+      changed_when: false
+
+    - name: Ensure strictly version-matched talosctl ({{ talos_version }}) is installed
       get_url:
         url: "https://github.com/siderolabs/talos/releases/download/{{ talos_version }}/talosctl-linux-amd64"
         dest: /usr/local/bin/talosctl
         mode: '0755'
+        force: yes
+      when: talosctl_installed.rc != 0 or talos_version not in talosctl_installed.stdout
       become: yes
 
     - name: Request Custom ISO Schematic from Talos Image Factory
@@ -160,21 +172,6 @@
       become: yes
       when: vm_state.rc != 0
 
-    #- name: Wait for VM to boot and acquire an IP address
-    #  shell: |
-    #    MAC=$(virsh domiflist {{ vm_name }} | awk '/default/ {print $5}')
-    #    virsh net-dhcp-leases default | grep -i "$MAC" | awk '{print $5}' | cut -d/ -f1
-    #  register: vm_ip_cmd
-    #  until: vm_ip_cmd.stdout != ""
-    #  retries: 30
-    #  delay: 5
-    #  become: yes
-    #  changed_when: false
-
-    #- name: Capture VM IP Address
-    #  set_fact:
-    #    vm_ip: "{{ vm_ip_cmd.stdout }}"
-
     - name: Check if cryptographic keys already exist
       stat:
         path: "{{ lab_dir }}/talosconfig"
@@ -183,36 +180,130 @@
     - name: Configuration and Bootstrap Sequence
       when: not talosconfig_stat.stat.exists
       block:
-        - name: Write patch configuration
+        - name: Write shared node patch configuration (Option B + Talos ingress firewall)
           copy:
             dest: "{{ lab_dir }}/patch.yaml"
             content: |
+              apiVersion: v1alpha1
+              kind: KubeNodeConfig
+              nodeIP:
+                validSubnets:
+                  - {{ mgmt_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: DHCPv4Config
+              name: {{ iface_mgmt }}
+              ---
+              apiVersion: v1alpha1
+              kind: DHCPv4Config
+              name: {{ iface_data }}
+              routeMetric: 2048
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkDefaultActionConfig
+              ingress: block
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
+              name: allow-dhcp-renewal
+              portSelector:
+                ports:
+                  - 68
+                protocol: udp
+              ingress:
+                - subnet: {{ mgmt_subnet }}
+                - subnet: {{ data_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
+              name: allow-mgmt-apis
+              portSelector:
+                ports:
+                  - 50000
+                  - 6443
+                protocol: tcp
+              ingress:
+                - subnet: {{ mgmt_subnet }}
+                - subnet: {{ lan_subnet }}
+                - subnet: {{ oob_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
+              name: allow-cluster-internal-tcp
+              portSelector:
+                ports:
+                  - 2379-2380
+                  - 4240
+                  - 4244-4245
+                  - 10250
+                  - 50001
+                protocol: tcp
+              ingress:
+                - subnet: {{ mgmt_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
+              name: allow-pods-apiserver
+              portSelector:
+                ports:
+                  - 6443
+                protocol: tcp
+              ingress:
+                - subnet: {{ pod_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: NetworkRuleConfig
+              name: allow-cilium-vxlan
+              portSelector:
+                ports:
+                  - 8472
+                protocol: udp
+              ingress:
+                - subnet: {{ mgmt_subnet }}
+
+        - name: Write control-plane patch configuration (etcd pinning, no kube-proxy/Flannel, allow scheduling)
+          copy:
+            dest: "{{ lab_dir }}/patch-controlplane.yaml"
+            content: |
               cluster:
-                allowSchedulingOnControlPlanes: true
-                network:
-                  cni:
-                    name: none
-                proxy:
-                  disabled: true
-              machine:
-                network:
-                  interfaces:
-                    - interface: {{ iface_mgmt }}
-                      dhcp: true
-                    - interface: {{ iface_data }}
-                      dhcp: true
-                      dhcpOptions:
-                        routeMetric: 2048
-                install:
-                  disk: /dev/vda
-                  image: factory.talos.dev/installer/{{ factory_id }}:{{ talos_version }}
+                etcd:
+                  advertisedSubnets:
+                    - {{ mgmt_subnet }}
+                  listenSubnets:
+                    - {{ mgmt_subnet }}
+              ---
+              apiVersion: v1alpha1
+              kind: KubeProxyConfig
+              enabled: false
+              ---
+              apiVersion: v1alpha1
+              kind: KubeFlannelCNIConfig
+              $patch: delete
+              ---
+              apiVersion: v1alpha1
+              kind: KubeNodeConfig
+              labels:
+                node.kubernetes.io/exclude-from-external-load-balancers:
+                  $patch: delete
+              taints:
+                node-role.kubernetes.io/control-plane:
+                  $patch: delete
 
         - name: Generate cluster configuration
           command: >
             talosctl gen config talos-k8s https://{{ vm_ip }}:6443
+            --install-disk /dev/vda
+            --install-image factory.talos.dev/metal-installer/{{ factory_id }}:{{ talos_version }}
             --config-patch @patch.yaml
+            --config-patch-control-plane @patch-controlplane.yaml
           args:
             chdir: "{{ lab_dir }}"
+
+        - name: Strictly validate generated Talos control-plane configuration
+          command: "talosctl validate --config controlplane.yaml --mode metal --strict"
+          args:
+            chdir: "{{ lab_dir }}"
+          changed_when: false
 
         - name: Point local talosctl to the new VM
           command: "talosctl config {{ item }} {{ vm_ip }}"
@@ -255,7 +346,7 @@
             chdir: "{{ lab_dir }}"
 
         - name: Extract kubeconfig for kubectl access
-          command: "talosctl kubeconfig ."
+          command: "talosctl kubeconfig . --force"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           args:
@@ -292,7 +383,7 @@
         - name: Install Cilium via Helm (replica count 1 for a single node cluster)
           command: >
             helm upgrade --install cilium cilium/cilium
-            --version 1.16.1
+            --version {{ cilium_version }}
             --namespace kube-system
             --create-namespace
             --kubeconfig {{ lab_dir }}/kubeconfig
@@ -303,10 +394,12 @@
             --set securityContext.capabilities.cleanCiliumState="{NET_ADMIN,SYS_ADMIN,SYS_RESOURCE}"
             --set cgroup.autoMount.enabled=false
             --set cgroup.hostRoot=/sys/fs/cgroup
+            --set bpf.hostLegacyRouting=true
+            --set socketLB.hostNamespaceOnly=true
             --set k8sServiceHost=localhost
             --set k8sServicePort=7445
-            --set devices="{ {{ iface_mgmt }}, {{ iface_data }} }"
-            --set directRoutingDevice={{ iface_mgmt }}
+            --set "devices={{ iface_mgmt }}\,{{ iface_data }}"
+            --set extraConfig.direct-routing-device={{ iface_mgmt }}
             --set l2announcements.enabled=true
           register: cilium_install
           changed_when: "'Release \"cilium\" does not exist. Installing it now.' in cilium_install.stdout or 'has been upgraded' in cilium_install.stdout"
@@ -317,6 +410,13 @@
           until: node_ready.stdout == "True"
           retries: 30
           delay: 10
+          changed_when: false
+
+        - name: Wait for Cilium operator and CoreDNS to be ready
+          command: "kubectl --kubeconfig {{ lab_dir }}/kubeconfig -n kube-system rollout status {{ item }} --timeout=180s"
+          loop:
+            - deployment/cilium-operator
+            - deployment/coredns
           changed_when: false
 
         - name: Verify node is healthy (kubectl describe)
@@ -330,6 +430,22 @@
       environment:
         KUBECONFIG: "{{ lab_dir }}/kubeconfig"
       changed_when: false
+
+    - name: Run cluster and control/data-plane isolation verification suite
+      command: "{{ lab_dir }}/verify.sh"
+      environment:
+        KUBECONFIG: "{{ lab_dir }}/kubeconfig"
+        TALOSCONFIG: "{{ lab_dir }}/talosconfig"
+        MGMT_IP: "{{ vm_ip }}"
+        DATA_IP: "10.50.40.10"
+        LB_VIP: "10.50.40.200"
+        IFACE_DATA: "{{ iface_data }}"
+      register: verify_result
+      changed_when: false
+
+    - name: Print verification summary
+      debug:
+        var: verify_result.stdout_lines
 
   handlers:
     - name: Reload NetworkManager

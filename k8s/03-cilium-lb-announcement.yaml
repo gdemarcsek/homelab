@@ -1,4 +1,4 @@
-apiVersion: "cilium.io/v2alpha1"
+apiVersion: "cilium.io/v2"
 kind: CiliumLoadBalancerIPPool
 metadata:
   name: home-network-pool
@@ -13,7 +13,7 @@ metadata:
   name: default-l2-policy
 spec:
   interfaces:
-    - enx525400000002
+    - enp2s0
   externalIPs: true
   loadBalancerIPs: true
 
