@@ -13,7 +13,7 @@ metadata:
   name: default-l2-policy
 spec:
   interfaces:
-    - enx525400000002
+    - enp2s0
   externalIPs: true
   loadBalancerIPs: true
 

@@ -26,8 +26,8 @@ Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K ta
 - **Hypervisor**: KVM / QEMU managed via libvirt.
 - **VM Configuration (`talos-k8s`)**:
   - Dual vNIC setup (**Option B — DMZ Front-End**):
-    1. Management / Cluster Fabric (`iface_mgmt`): `mac=52:54:00:00:00:01` (`enx525400000001`) bridged to `br-mgmt` (VLAN 50, IP `10.50.50.10/24`, default gateway `10.50.50.1` — Talos API `:50000`, K8s API `:6443`, `etcd` `:2379-2380`, pinned `kubelet` `InternalIP` `:10250`, Cilium direct routing / VXLAN `:8472`, and outbound internet egress).
-    2. Service Front-End (`iface_data`): `mac=52:54:00:00:00:02` (`enx525400000002`) bridged to `br-data` (VLAN 40, IP `10.50.40.10/24` — Cilium L2 LoadBalancer VIPs only; no cluster/mgmt sockets allowed via Talos host ingress firewall).
+    1. Management / Cluster Fabric (`iface_mgmt`): `mac=52:54:00:00:00:01` (`enp1s0`) bridged to `br-mgmt` (VLAN 50, IP `10.50.50.10/24`, default gateway `10.50.50.1` — Talos API `:50000`, K8s API `:6443`, `etcd` `:2379-2380`, pinned `kubelet` `InternalIP` `:10250`, Cilium direct routing / VXLAN `:8472`, and outbound internet egress).
+    2. Service Front-End (`iface_data`): `mac=52:54:00:00:00:02` (`enp2s0`) bridged to `br-data` (VLAN 40, IP `10.50.40.10/24` — Cilium L2 LoadBalancer VIPs only; no cluster/mgmt sockets allowed via Talos host ingress firewall).
   - System Extensions: `siderolabs/gvisor`, `siderolabs/kata-containers`.
 
 ## 3. Kubernetes & Cilium
@@ -38,9 +38,9 @@ Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K ta
     - `:2379-2380` (`etcd`), `:10250` (`kubelet`), `:50001` (`trustd`), `:4240`/`:4244-4245` (Cilium/Hubble), `:8472/udp` (Cilium VXLAN): `10.50.50.0/24` only.
     - `:68/udp` (DHCP renewals): `10.50.50.0/24`, `10.50.40.0/24`.
     - Everything else (including any management/cluster-internal access from VLAN 40) is dropped.
-- **CNI**: Cilium `v1.20.5` (Kube-proxy replacement mode enabled on `enx525400000001,enx525400000002`, `bpf.hostLegacyRouting=true` for Talos hostDNS compatibility, `socketLB.hostNamespaceOnly=true` for Kata/gVisor & service mesh ClusterIP compatibility).
-  - Direct Routing Device: `enx525400000001` (management / cluster fabric vNIC).
-  - L2 Announcements: Enabled on `enx525400000002` (VLAN 40 service front-end vNIC).
+- **CNI**: Cilium `v1.20.5` (Kube-proxy replacement mode enabled on `enp1s0,enp2s0`, `bpf.hostLegacyRouting=true` for Talos hostDNS compatibility, `socketLB.hostNamespaceOnly=true` for Kata/gVisor & service mesh ClusterIP compatibility).
+  - Direct Routing Device: `enp1s0` (management / cluster fabric vNIC).
+  - L2 Announcements: Enabled on `enp2s0` (VLAN 40 service front-end vNIC).
   - LoadBalancer IP Pool: `10.50.40.200-220` (`cilium.io/v2`).
   - Egress Policy (`dmz-block-lan-egress`): Cluster-wide Cilium policy (`enableDefaultDeny.egress: false`) denying pod egress to `192.168.88.0/24` (LAN), `192.168.60.0/24` (Guest), `192.168.99.0/24` (OOB), and `10.50.50.0/24` (Management/Hypervisor) while allowing cluster and internet egress.
   - Target Service: Kata Nginx LoadBalancer (`10.50.40.200:80`).
@@ -101,12 +101,12 @@ Simple kubernetes homelab infra for my little intel nuc: `ansible-playbook -K ta
                           |                Talos Linux KVM VM                    |
                           |                (talos-k8s v1.14.7)                   |
                           |                                                      |
-                          |  NIC 1 (52:54:00:00:00:01 / enx525400000001)         |
+                          |  NIC 1 (52:54:00:00:00:01 / enp1s0)                    |
                           |  IP: 10.50.50.10/24, GW: 10.50.50.1 (Cluster Fabric) |
                           |  - Talos API (:50000), K8s API (:6443), etcd         |
                           |  - Kubelet InternalIP (:10250) & Cilium VXLAN        |
                           |                                                      |
-                          |  NIC 2 (52:54:00:00:00:02 / enx525400000002)         |
+                          |  NIC 2 (52:54:00:00:00:02 / enp2s0)                    |
                           |  IP: 10.50.40.10/24, no GW (DMZ Service Front-End)   |
                           |  - Cilium L2 LoadBalancer VIPs ONLY (10.50.40.200+)  |
                           |  - Talos nftables default-block drops host ingress   |
