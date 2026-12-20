@@ -1,17 +1,14 @@
 ---
-- name: Bootstrap Hardware-Isolated Talos Enclave
+- name: Bootstrap Hardware-Isolated 3-Node Talos Enclave
   hosts: localhost
   connection: local
   gather_facts: yes
   vars:
-    vm_name: talos-k8s
+    cluster_name: talos-k8s
     talos_version: v1.14.7
     cilium_version: "1.20.5"
     lab_dir: "{{ lookup('env', 'HOME') }}/lab/talos"
-    iso_path: "/var/lib/libvirt/images/{{ vm_name }}-{{ talos_version }}.iso"
-    disk_path: "/var/lib/libvirt/images/{{ vm_name }}.qcow2"
-    mac_mgmt: "52:54:00:00:00:01"
-    mac_data: "52:54:00:00:00:02"
+    iso_path: "/var/lib/libvirt/images/{{ cluster_name }}-{{ talos_version }}.iso"
     iface_mgmt: "enp1s0"
     iface_data: "enp2s0"
     mgmt_subnet: "10.50.50.0/24"
@@ -19,7 +16,33 @@
     pod_subnet: "10.244.0.0/16"
     lan_subnet: "192.168.88.0/24"
     oob_subnet: "192.168.99.0/24"
-    vm_ip: "10.50.50.10"
+    cp_ip: "10.50.50.10"
+    nodes:
+      - name: talos-cp-1
+        role: controlplane
+        memory_mb: 10240
+        vcpus: 2
+        disk_gb: 40
+        mgmt_ip: "10.50.50.10"
+        mac_mgmt: "52:54:00:00:00:01"
+      - name: talos-worker-1
+        role: worker
+        memory_mb: 22528
+        vcpus: 4
+        disk_gb: 50
+        mgmt_ip: "10.50.50.12"
+        mac_mgmt: "52:54:00:00:00:11"
+        data_ip: "10.50.40.12"
+        mac_data: "52:54:00:00:00:12"
+      - name: talos-worker-2
+        role: worker
+        memory_mb: 22528
+        vcpus: 4
+        disk_gb: 50
+        mgmt_ip: "10.50.50.13"
+        mac_mgmt: "52:54:00:00:00:21"
+        data_ip: "10.50.40.13"
+        mac_data: "52:54:00:00:00:22"
   tasks:
     - name: Pre-flight Sanity Checks
       block:
@@ -38,7 +61,6 @@
             that: kvm_nested.stdout in ['Y', '1', 'y']
             fail_msg: "Nested KVM is not enabled on the host. Please check kernel parameters."
 
-
     - name: Ensure 802.1Q VLAN module is loaded on boot
       copy:
         dest: /etc/modules-load.d/8021q.conf
@@ -53,7 +75,7 @@
         name: 8021q
         state: present
       become: yes
-    
+
     - name: Disable WiFi on next reboot
       copy:
         dest: /etc/modprobe.d/disable-wifi.conf
@@ -146,31 +168,37 @@
         dest: "{{ iso_path }}"
       become: yes
 
-    - name: Check if KVM Virtual Machine already exists
-      command: virsh domstate {{ vm_name }}
-      register: vm_state
+    - name: Check existing KVM Virtual Machines
+      command: "virsh domstate {{ item.name }}"
+      loop: "{{ nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: vm_states
       ignore_errors: yes
       changed_when: false
       become: yes
 
-    - name: Provision KVM Virtual Machine (Skipped if already running)
+    - name: Provision KVM Virtual Machines (Skipped if already existing)
       command: >
         virt-install
         --virt-type kvm
-        --name {{ vm_name }}
-        --memory 32768
-        --vcpus 4
+        --name {{ item.item.name }}
+        --memory {{ item.item.memory_mb }}
+        --vcpus {{ item.item.vcpus }}
         --autostart
         --cpu host-passthrough
-        --disk path={{ disk_path }},bus=virtio,size=40,format=qcow2
+        --disk path=/var/lib/libvirt/images/{{ item.item.name }}.qcow2,bus=virtio,size={{ item.item.disk_gb }},format=qcow2,cache=writeback
         --cdrom {{ iso_path }}
         --os-variant linux2022
-        --network bridge=br-mgmt,model=virtio,mac={{ mac_mgmt }}
-        --network bridge=br-data,model=virtio,mac={{ mac_data }}
+        --network bridge=br-mgmt,model=virtio,mac={{ item.item.mac_mgmt }}
+        {% if item.item.mac_data is defined %}--network bridge=br-data,model=virtio,mac={{ item.item.mac_data }}{% endif %}
         --graphics none
         --noautoconsole
+      loop: "{{ vm_states.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc != 0
       become: yes
-      when: vm_state.rc != 0
 
     - name: Check if cryptographic keys already exist
       stat:
@@ -193,11 +221,6 @@
               apiVersion: v1alpha1
               kind: DHCPv4Config
               name: {{ iface_mgmt }}
-              ---
-              apiVersion: v1alpha1
-              kind: DHCPv4Config
-              name: {{ iface_data }}
-              routeMetric: 2048
               ---
               apiVersion: v1alpha1
               kind: NetworkDefaultActionConfig
@@ -261,7 +284,7 @@
               ingress:
                 - subnet: {{ mgmt_subnet }}
 
-        - name: Write control-plane patch configuration (etcd pinning, no kube-proxy/Flannel, allow scheduling)
+        - name: Write control-plane patch configuration (etcd pinning, no kube-proxy/Flannel; keeps NoSchedule taint)
           copy:
             dest: "{{ lab_dir }}/patch-controlplane.yaml"
             content: |
@@ -279,74 +302,108 @@
               apiVersion: v1alpha1
               kind: KubeFlannelCNIConfig
               $patch: delete
-              ---
-              apiVersion: v1alpha1
-              kind: KubeNodeConfig
-              labels:
-                node.kubernetes.io/exclude-from-external-load-balancers:
-                  $patch: delete
-              taints:
-                node-role.kubernetes.io/control-plane:
-                  $patch: delete
 
-        - name: Generate cluster configuration
+        - name: Write worker patch configuration (VLAN 40 data-plane NIC with deprioritized route metric)
+          copy:
+            dest: "{{ lab_dir }}/patch-worker.yaml"
+            content: |
+              apiVersion: v1alpha1
+              kind: DHCPv4Config
+              name: {{ iface_data }}
+              routeMetric: 2048
+
+        - name: Generate base cluster configuration
           command: >
-            talosctl gen config talos-k8s https://{{ vm_ip }}:6443
+            talosctl gen config {{ cluster_name }} https://{{ cp_ip }}:6443
             --install-disk /dev/vda
             --install-image factory.talos.dev/metal-installer/{{ factory_id }}:{{ talos_version }}
             --config-patch @patch.yaml
             --config-patch-control-plane @patch-controlplane.yaml
+            --config-patch-worker @patch-worker.yaml
           args:
             chdir: "{{ lab_dir }}"
 
-        - name: Strictly validate generated Talos control-plane configuration
-          command: "talosctl validate --config controlplane.yaml --mode metal --strict"
+        - name: Generate per-node Talos configs with static hostnames
+          command: >
+            talosctl machineconfig patch {{ item.role }}.yaml
+            --patch '{"apiVersion":"v1alpha1","kind":"HostnameConfig","auto":"off","hostname":"{{ item.name }}"}'
+            -o {{ item.name }}.yaml
           args:
             chdir: "{{ lab_dir }}"
+          loop: "{{ nodes }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Strictly validate generated per-node Talos configurations
+          command: "talosctl validate --config {{ item.name }}.yaml --mode metal --strict"
+          args:
+            chdir: "{{ lab_dir }}"
+          loop: "{{ nodes }}"
+          loop_control:
+            label: "{{ item.name }}"
           changed_when: false
 
-        - name: Point local talosctl to the new VM
-          command: "talosctl config {{ item }} {{ vm_ip }}"
+        - name: Point local talosctl to the control-plane node
+          command: "talosctl config {{ item }} {{ cp_ip }}"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           loop:
             - endpoint
             - node
 
-        - name: Ensure Talos API is ready
+        - name: Wait for Talos maintenance API on all nodes
           wait_for:
-            host: "{{ vm_ip }}"
+            host: "{{ item.mgmt_ip }}"
             port: 50000
             state: started
-            delay: 5
-            timeout: 120
+            delay: 2
+            timeout: 180
+          loop: "{{ nodes }}"
+          loop_control:
+            label: "{{ item.name }} ({{ item.mgmt_ip }})"
 
-        - name: Apply configuration (Flashes OS to disk)
-          command: "talosctl apply-config --insecure --nodes {{ vm_ip }} --file controlplane.yaml"
+        - name: Apply configuration to all nodes (Flashes OS to disk)
+          command: "talosctl apply-config --insecure --nodes {{ item.mgmt_ip }} --file {{ item.name }}.yaml"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           args:
             chdir: "{{ lab_dir }}"
+          loop: "{{ nodes }}"
+          loop_control:
+            label: "{{ item.name }} ({{ item.mgmt_ip }})"
 
-        - name: Wait for Talos to reboot and enforce mTLS
-          command: "talosctl version --nodes {{ vm_ip }}"
+        - name: Wait for control-plane node to reboot and enforce mTLS
+          command: "talosctl version --nodes {{ cp_ip }}"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
-          register: api_check
-          until: api_check.rc == 0
-          retries: 30
+          register: cp_api_check
+          until: cp_api_check.rc == 0
+          retries: 36
           delay: 10
           changed_when: false
 
         - name: Bootstrap the Kubernetes cluster (etcd initialization)
-          command: "talosctl bootstrap --nodes {{ vm_ip }}"
+          command: "talosctl bootstrap --nodes {{ cp_ip }}"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           args:
             chdir: "{{ lab_dir }}"
 
+        - name: Wait for worker nodes to reboot and enforce mTLS
+          command: "talosctl version --nodes {{ item.mgmt_ip }}"
+          environment:
+            TALOSCONFIG: "{{ lab_dir }}/talosconfig"
+          register: worker_api_check
+          until: worker_api_check.rc == 0
+          retries: 36
+          delay: 10
+          changed_when: false
+          loop: "{{ nodes | selectattr('role', 'equalto', 'worker') | list }}"
+          loop_control:
+            label: "{{ item.name }} ({{ item.mgmt_ip }})"
+
         - name: Extract kubeconfig for kubectl access
-          command: "talosctl kubeconfig . --force"
+          command: "talosctl kubeconfig . --force --nodes {{ cp_ip }}"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           args:
@@ -354,16 +411,16 @@
 
     - name: Post-deployment Validation & Networking
       block:
-        - name: Wait for Kubernetes API to become responsive
-          command: kubectl --kubeconfig {{ lab_dir }}/kubeconfig get nodes
-          register: k8s_api
-          until: k8s_api.rc == 0
-          retries: 30
+        - name: Wait for Kubernetes API and all {{ nodes | length }} nodes to register
+          command: kubectl --kubeconfig {{ lab_dir }}/kubeconfig get nodes --no-headers
+          register: k8s_nodes
+          until: k8s_nodes.rc == 0 and (k8s_nodes.stdout_lines | length) == (nodes | length)
+          retries: 36
           delay: 10
           changed_when: false
 
-        - name: Verify Talos extensions (Kata & gVisor) are successfully loaded
-          shell: "talosctl get extensions --nodes {{ vm_ip }} | grep -E 'kata-containers|gvisor'"
+        - name: Verify Talos extensions (Kata & gVisor) are loaded on all nodes
+          shell: "talosctl get extensions --nodes {{ item.mgmt_ip }} | grep -E 'kata-containers|gvisor'"
           environment:
             TALOSCONFIG: "{{ lab_dir }}/talosconfig"
           register: talos_extensions
@@ -371,6 +428,9 @@
           failed_when: >
             'kata-containers' not in talos_extensions.stdout or
             'gvisor' not in talos_extensions.stdout
+          loop: "{{ nodes }}"
+          loop_control:
+            label: "{{ item.name }} ({{ item.mgmt_ip }})"
 
         - name: Add Cilium Helm repository
           command: helm repo add cilium https://helm.cilium.io/
@@ -380,7 +440,7 @@
           command: helm repo update
           changed_when: false
 
-        - name: Install Cilium via Helm (replica count 1 for a single node cluster)
+        - name: Install Cilium via Helm (multi-node, HA operator, dynamic enp+ device matching)
           command: >
             helm upgrade --install cilium cilium/cilium
             --version {{ cilium_version }}
@@ -388,7 +448,7 @@
             --create-namespace
             --kubeconfig {{ lab_dir }}/kubeconfig
             --set ipam.mode=kubernetes
-            --set operator.replicas=1
+            --set operator.replicas=2
             --set kubeProxyReplacement=true
             --set securityContext.capabilities.ciliumAgent="{CHOWN,KILL,NET_ADMIN,NET_RAW,IPC_LOCK,SYS_ADMIN,SYS_RESOURCE,DAC_OVERRIDE,FOWNER,SETGID,SETUID}"
             --set securityContext.capabilities.cleanCiliumState="{NET_ADMIN,SYS_ADMIN,SYS_RESOURCE}"
@@ -398,32 +458,40 @@
             --set socketLB.hostNamespaceOnly=true
             --set k8sServiceHost=localhost
             --set k8sServicePort=7445
-            --set "devices={{ iface_mgmt }}\,{{ iface_data }}"
+            --set devices=enp+
             --set extraConfig.direct-routing-device={{ iface_mgmt }}
             --set l2announcements.enabled=true
           register: cilium_install
           changed_when: "'Release \"cilium\" does not exist. Installing it now.' in cilium_install.stdout or 'has been upgraded' in cilium_install.stdout"
 
-        - name: Wait for the Kubernetes node to become Ready (Cilium running)
-          command: kubectl --kubeconfig {{ lab_dir }}/kubeconfig get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}'
-          register: node_ready
-          until: node_ready.stdout == "True"
-          retries: 30
+        - name: Wait for all Kubernetes nodes to become Ready (Cilium running)
+          command: >
+            kubectl --kubeconfig {{ lab_dir }}/kubeconfig get nodes
+            -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
+          register: nodes_ready
+          until: nodes_ready.stdout_lines | select('equalto', 'True') | list | length == (nodes | length)
+          retries: 36
           delay: 10
           changed_when: false
 
-        - name: Wait for Cilium operator and CoreDNS to be ready
+        - name: Wait for Cilium DaemonSet, Cilium operator, and CoreDNS to be ready
           command: "kubectl --kubeconfig {{ lab_dir }}/kubeconfig -n kube-system rollout status {{ item }} --timeout=180s"
           loop:
+            - daemonset/cilium
             - deployment/cilium-operator
             - deployment/coredns
           changed_when: false
 
-        - name: Verify node is healthy (kubectl describe)
-          command: "kubectl describe node"
+        - name: Show cluster nodes overview
+          command: "kubectl get nodes -o wide"
           environment:
             KUBECONFIG: "{{ lab_dir }}/kubeconfig"
+          register: nodes_overview
           changed_when: false
+
+        - name: Print cluster nodes overview
+          debug:
+            var: nodes_overview.stdout_lines
 
     - name: Deploy some basic cluster resources
       command: "kubectl apply -f {{ lab_dir }}/k8s"
@@ -436,8 +504,9 @@
       environment:
         KUBECONFIG: "{{ lab_dir }}/kubeconfig"
         TALOSCONFIG: "{{ lab_dir }}/talosconfig"
-        MGMT_IP: "{{ vm_ip }}"
-        DATA_IP: "10.50.40.10"
+        CP_NAME: "talos-cp-1"
+        CP_IP: "{{ cp_ip }}"
+        WORKERS: "talos-worker-1:10.50.50.12:10.50.40.12 talos-worker-2:10.50.50.13:10.50.40.13"
         LB_VIP: "10.50.40.200"
         IFACE_DATA: "{{ iface_data }}"
       register: verify_result

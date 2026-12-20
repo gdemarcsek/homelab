@@ -6,4 +6,6 @@ controlplane.yaml
 worker.yaml
 patch.yaml
 patch-controlplane.yaml
-
+patch-worker.yaml
+talos-cp-*.yaml
+talos-worker-*.yaml
